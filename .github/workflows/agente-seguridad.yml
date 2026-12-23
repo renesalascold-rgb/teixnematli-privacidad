@@ -113,8 +113,8 @@ jobs:
       - name: Guardar los cambios como parche
         id: parche
         run: |
-          git add -A -- . ':!.github' ':!**/node_modules/**' ':!node_modules'
-          git diff --cached --binary > "$RUNNER_TEMP/arreglo.patch"
+          git add -A
+          git diff --cached --binary -- . ':!.github' ':(exclude,glob)**/node_modules/**' > "$RUNNER_TEMP/arreglo.patch"
           if [ -s "$RUNNER_TEMP/arreglo.patch" ]; then echo "hay=si"; else echo "hay=no"; fi >> "$GITHUB_OUTPUT"
           { cat "$RUNNER_TEMP/informe.md"; if [ -s "$RUNNER_TEMP/claude.md" ]; then printf '\n### Lo que hizo Claude\n\n'; cat "$RUNNER_TEMP/claude.md"; fi; } > "$RUNNER_TEMP/cuerpo.md"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
