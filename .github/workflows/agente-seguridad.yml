@@ -1,0 +1,172 @@
+name: Agente de seguridad
+# Revisa en cada cambio y una vez por semana. Si encuentra algo que sabe arreglar, lo arregla, lo prueba y lo propone
+# en un pull request: nunca cambia main por su cuenta, porque main publica versiones.
+# Con el secreto CLAUDE_CODE_OAUTH_TOKEN (o ANTHROPIC_API_KEY), Claude también atiende lo que no es automático.
+on:
+  push:
+    branches: [main, 'claude/**']
+  schedule:
+    - cron: '30 10 * * 1'
+  workflow_dispatch:
+    inputs:
+      a_fondo:
+        description: Que Claude revise todo el código, aunque no haya fallas
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: agente-seguridad-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  revisar:
+    name: Revisar
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      fallas: ${{ steps.agente.outputs.fallas }}
+      arreglables: ${{ steps.agente.outputs.arreglables }}
+      publico: ${{ steps.agente.outputs.publico }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0 # los secretos borrados siguen en el historial
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Buscar secretos y revisar los flujos
+        run: bash .github/seguridad/herramientas.sh
+      - name: Revisar todo lo demás
+        id: agente
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/seguridad/agente.mjs revisar
+
+  # Aquí corre código del proyecto y Claude, por eso este trabajo no puede escribir en el repositorio.
+  arreglar:
+    name: Arreglar y probar
+    needs: revisar
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (inputs.a_fondo || (needs.revisar.outputs.fallas || '0') != '0' || (needs.revisar.outputs.arreglables || '0') != '0')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      hay: ${{ steps.parche.outputs.hay }}
+      fallas: ${{ steps.otra.outputs.fallas }}
+    env:
+      CON_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' || secrets.ANTHROPIC_API_KEY != '' }}
+      REPO_PUBLICO: ${{ needs.revisar.outputs.publico || 'true' }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Buscar secretos y revisar los flujos
+        run: bash .github/seguridad/herramientas.sh
+      - name: Aplicar parches de dependencias
+        run: node .github/seguridad/agente.mjs corregir
+      # Este informe lleva todo el detalle, incluso en un repositorio público: es solo para Claude y no se publica.
+      - name: Preparar a Claude
+        id: claude
+        if: env.CON_CLAUDE == 'true' && (inputs.a_fondo || needs.revisar.outputs.fallas != '0')
+        run: | # zizmor: ignore[adhoc-packages] la versión va fija
+          mkdir "$RUNNER_TEMP/claude"
+          REPO_PUBLICO=false SALIDA_AGENTE="$RUNNER_TEMP/claude" SIN_ERROR=1 GITHUB_OUTPUT='' GITHUB_STEP_SUMMARY='' node .github/seguridad/agente.mjs revisar > /dev/null
+          cp "$RUNNER_TEMP/claude/informe.md" informe.md
+          npm install --global --no-audit --no-fund @anthropic-ai/claude-code@2.1.357
+      # La clave de Claude solo existe en este paso, y lo que Claude ejecuta (npm test) no la recibe.
+      - name: Claude arregla lo que no es automático
+        if: steps.claude.outcome == 'success'
+        continue-on-error: true
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1'
+        run: |
+          [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || unset CLAUDE_CODE_OAUTH_TOKEN
+          [ -n "$ANTHROPIC_API_KEY" ] || unset ANTHROPIC_API_KEY
+          extra="El informe está en informe.md."
+          [ "$REPO_PUBLICO" = false ] || extra="$extra El repositorio es público: en tu resumen no describas fallos que sigan abiertos."
+          timeout 30m claude --print "$(cat .github/seguridad/encargo.md) $extra" \
+            --permission-mode acceptEdits --max-budget-usd 5 \
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(npm test:*),Bash(npm ci --ignore-scripts)" > "$RUNNER_TEMP/claude.md"
+      - name: Probar otra vez
+        id: otra
+        env:
+          SIN_ERROR: '1'
+        run: |
+          rm -f informe.md
+          node .github/seguridad/agente.mjs revisar
+      - name: Guardar los cambios como parche
+        id: parche
+        run: |
+          git add -A -- . ':!.github' ':!**/node_modules/**' ':!node_modules'
+          git diff --cached --binary > "$RUNNER_TEMP/arreglo.patch"
+          if [ -s "$RUNNER_TEMP/arreglo.patch" ]; then echo "hay=si"; else echo "hay=no"; fi >> "$GITHUB_OUTPUT"
+          { cat "$RUNNER_TEMP/informe.md"; if [ -s "$RUNNER_TEMP/claude.md" ]; then printf '\n### Lo que hizo Claude\n\n'; cat "$RUNNER_TEMP/claude.md"; fi; } > "$RUNNER_TEMP/cuerpo.md"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: arreglo
+          path: |
+            ${{ runner.temp }}/arreglo.patch
+            ${{ runner.temp }}/cuerpo.md
+          retention-days: 7
+
+  # Único trabajo con permiso de escribir. No corre código del proyecto: solo aplica el parche.
+  proponer:
+    name: Proponer el arreglo
+    needs: arreglar
+    if: ${{ !cancelled() && needs.arreglar.result == 'success' && (needs.arreglar.outputs.hay == 'si' || needs.arreglar.outputs.fallas != '0') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RAMA: agente/seguridad
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: arreglo
+          path: ${{ runner.temp }}
+      - name: Subir la rama
+        if: needs.arreglar.outputs.hay == 'si'
+        run: |
+          git apply --index "$RUNNER_TEMP/arreglo.patch"
+          git -c user.name="Agente de seguridad" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "Seguridad: arreglos del agente"
+          gh auth setup-git
+          git push --force origin "HEAD:refs/heads/$RAMA"
+      - name: Abrir o actualizar el aviso
+        env:
+          HAY: ${{ needs.arreglar.outputs.hay }}
+          TITULO: 'Seguridad: arreglos del agente'
+        run: |
+          cuerpo="$RUNNER_TEMP/cuerpo.md"
+          if [ "$HAY" = si ]; then
+            pr=$(gh pr list --head "$RAMA" --state open --json number --jq '.[0].number // empty')
+            if [ -n "$pr" ]; then gh pr edit "$pr" --body-file "$cuerpo"; exit 0; fi
+            if gh pr create --base main --head "$RAMA" --title "$TITULO" --body-file "$cuerpo"; then exit 0; fi
+            # Si el repositorio no deja que Actions abra pull requests, queda un issue con el enlace.
+            printf '\n[Abrir el pull request con el arreglo](%s/%s/compare/main...%s?expand=1)\n' "$GITHUB_SERVER_URL" "$GH_REPO" "$RAMA" >> "$cuerpo"
+          fi
+          n=$(gh issue list --state open --limit 100 --json number,title --jq "[.[]|select(.title==\"$TITULO\")][0].number // empty")
+          if [ -n "$n" ]; then gh issue edit "$n" --body-file "$cuerpo"; else gh issue create --title "$TITULO" --body-file "$cuerpo"; fi

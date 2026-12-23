@@ -1,0 +1,8 @@
+# Reglas de siempre de gitleaks, menos los nombres con que las apps guardan en localStorage ('boveda-apuntes-v1'):
+# parecen llaves, pero no son secretos.
+[extend]
+useDefault = true
+
+[allowlist]
+regexTarget = "line"
+regexes = ['''KEY\s*=\s*.[a-z_-]+[-_]v\d+\b''']
